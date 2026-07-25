@@ -80,9 +80,21 @@ def login():
             error = 'Incorrect password.'
             
         if error is None:
+            # If the instance has no admin at all yet (e.g. a user was
+            # created before the auto-admin logic existed), promote
+            # whoever successfully logs in first.
+            if not user['is_admin']:
+                conn = get_db()
+                admin_count = conn.execute("SELECT COUNT(*) AS c FROM users WHERE is_admin = 1").fetchone()['c']
+                if admin_count == 0:
+                    conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (user['id'],))
+                    conn.commit()
+                    user = get_user_by_username(username)
+                    current_app.logger.info(f"[Auth] Promoted '{username}' to admin on login (no admin existed on instance).")
+
             session.clear()
             session['user_id'] = user['id']
-            session['username'] = user['username'] 
+            session['username'] = user['username']
             current_app.logger.info(f"[Auth] User '{username}' logged in.")
             return redirect(url_for('views.index'))
             
