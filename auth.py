@@ -36,13 +36,20 @@ def register():
                 # Generate a random API token for this user
                 api_token = secrets.token_urlsafe(16)
                 pw_hash = generate_password_hash(password)
-                
+
+                # The very first user on a fresh instance becomes admin automatically.
+                admin_count = conn.execute("SELECT COUNT(*) AS c FROM users WHERE is_admin = 1").fetchone()['c']
+                is_admin = 1 if admin_count == 0 else 0
+
                 conn.execute(
-                    "INSERT INTO users (username, password_hash, api_token, email) VALUES (?, ?, ?, ?)",
-                    (username, pw_hash, api_token, email)
+                    "INSERT INTO users (username, password_hash, api_token, email, is_admin) VALUES (?, ?, ?, ?, ?)",
+                    (username, pw_hash, api_token, email, is_admin)
                 )
                 conn.commit()
-                current_app.logger.info(f"[Auth] New user registered: {username} ({email})")
+                if is_admin:
+                    current_app.logger.info(f"[Auth] New user registered as ADMIN (first account on instance): {username} ({email})")
+                else:
+                    current_app.logger.info(f"[Auth] New user registered: {username} ({email})")
                 
                 # Send Welcome Email
                 subject = get_setting('email_subject_register', 'Welcome!')
