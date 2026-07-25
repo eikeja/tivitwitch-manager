@@ -42,6 +42,12 @@ document.addEventListener('DOMContentLoaded', () => {
             serverUrlElement.value = `${baseUrl}`;
         }
 
+        const username = document.body.dataset.username;
+        const epgUrlElement = document.getElementById('epg-url-display');
+        if (epgUrlElement) {
+            epgUrlElement.value = username ? `${baseUrl}/xmltv.php?username=${username}&password=YOUR_PASSWORD` : 'Error: No Username Found';
+        }
+
         const m3uUrlElement = document.getElementById('m3u-url-display');
         if (m3uUrlElement) {
             m3uUrlElement.value = apiToken ? `${baseUrl}/playlist.m3u?token=${apiToken}` : 'Error: No Token Found';

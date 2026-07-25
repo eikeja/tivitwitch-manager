@@ -8,7 +8,7 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 
-<body data-api-token="{{ g.user['api_token'] }}">
+<body data-api-token="{{ g.user['api_token'] }}" data-username="{{ g.user['username'] }}">
     <div class="container">
         <div class="header">
             <div class="title-container">
@@ -48,6 +48,13 @@
                 </li>
                 <li><strong>Username:</strong> <code>{{ g.user['username'] }}</code></li>
                 <li><strong>Password:</strong> <code>(your password)</code></li>
+                <li>
+                    <strong>EPG URL:</strong>
+                    <div class="copy-wrapper">
+                        <input type="text" id="epg-url-display" value="Loading..." readonly>
+                        <button class="copy-btn" data-copy-target="#epg-url-display">Copy</button>
+                    </div>
+                </li>
             </ul>
 
             <div class="m3u-info" id="m3u-setup-info" style="display: none;">
