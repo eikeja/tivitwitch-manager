@@ -20,6 +20,11 @@ def get_db():
         g.db = sqlite3.connect(DB_PATH)
         g.db.row_factory = sqlite3.Row
         
+        # Optimize SQLite for multi-process concurrency
+        g.db.execute("PRAGMA journal_mode=WAL;")
+        g.db.execute("PRAGMA busy_timeout=5000;")
+        g.db.execute("PRAGMA synchronous=NORMAL;")
+        
         # Simple Migration Check (Auto-add auth_token column)
         try:
             g.db.execute("SELECT auth_token FROM users LIMIT 1")

@@ -12,7 +12,6 @@ bp = Blueprint('views', __name__, url_prefix='')
 @bp.route('/')
 def index():
     """Serves the main web interface (index.html)."""
-    """Serves the main web interface (index.html)."""
     return render_template('index.html')
 
 @bp.route('/health')
@@ -66,10 +65,6 @@ def admin_update_user(user_id):
     flash(f'User {user_id} updated.', 'success')
     return redirect(url_for('views.admin_dashboard'))
 
-    conn.commit()
-    flash(f'User {user_id} updated.', 'success')
-    return redirect(url_for('views.admin_dashboard'))
-
 @bp.route('/admin/logs2') # Use new route to avoid potential conflicts/cache
 def admin_logs():
     if not g.user or not g.user['is_admin']:
@@ -81,8 +76,6 @@ def admin_logs():
     if os.path.exists(log_path):
         try:
             with open(log_path, 'r', encoding='utf-8') as f:
-                # Read last 500 lines efficiently-ish
-                # For now just read last 50KB to prevent huge loads
                 stat = os.stat(log_path)
                 if stat.st_size > 50000:
                     f.seek(stat.st_size - 50000)
@@ -111,7 +104,6 @@ def admin_save_settings():
         save('vod_count_per_channel', data.get('vod_count_per_channel', '5'))
         save('m3u_enabled', 'true' if data.get('m3u_enabled') else 'false')
         save('live_stream_mode', data.get('live_stream_mode', 'proxy'))
-        save('live_stream_mode', data.get('live_stream_mode', 'proxy'))
         save('free_channel_limit', data.get('free_channel_limit', '3'))
         save('poll_interval', data.get('poll_interval', '300'))
         
@@ -134,7 +126,6 @@ def admin_save_settings():
         save('smtp_from', data.get('smtp_from', ''))
         save('email_subject_register', data.get('email_subject_register', ''))
         save('email_body_register', data.get('email_body_register', ''))
-        save('email_subject_reset', data.get('email_subject_reset', ''))
         save('email_subject_reset', data.get('email_subject_reset', ''))
         save('email_body_reset', data.get('email_body_reset', ''))
 

@@ -8,6 +8,9 @@ if not os.path.exists(INSTANCE_FOLDER):
 
 DB_PATH = os.path.join(INSTANCE_FOLDER, 'channels.db')
 conn = sqlite3.connect(DB_PATH)
+conn.execute("PRAGMA journal_mode=WAL;")
+conn.execute("PRAGMA busy_timeout=5000;")
+conn.execute("PRAGMA synchronous=NORMAL;")
 cursor = conn.cursor()
 
 print(f"Initializing database at {DB_PATH}")
@@ -88,7 +91,6 @@ def add_column(table, column, type):
 # users table migration
 add_column('users', 'client_id', 'TEXT')
 add_column('users', 'client_secret', 'TEXT')
-# New fields for Admin/Premium/Email
 add_column('users', 'is_admin', 'INTEGER DEFAULT 0')
 add_column('users', 'subscription_tier', "TEXT DEFAULT 'free'")
 add_column('users', 'paypal_sub_id', 'TEXT')
@@ -139,20 +141,6 @@ default_settings = {
     # User Limits
     'free_channel_limit': '3'
 }
-
-# users table migration
-add_column('users', 'client_id', 'TEXT')
-add_column('users', 'client_secret', 'TEXT')
-# New fields for Admin/Premium/Email
-add_column('users', 'is_admin', 'INTEGER DEFAULT 0')
-add_column('users', 'subscription_tier', "TEXT DEFAULT 'free'")
-add_column('users', 'paypal_sub_id', 'TEXT')
-add_column('users', 'subscription_end', 'TEXT')
-add_column('users', 'email', 'TEXT UNIQUE')
-add_column('users', 'reset_token', 'TEXT')
-add_column('users', 'reset_token_expiry', 'TEXT')
-
-add_column('live_streams', 'epg_channel_id', 'TEXT')
    
 for key, value in default_settings.items():
     cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (key, value))
