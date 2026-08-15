@@ -60,6 +60,9 @@ token_cache = {}
 def get_db_connection():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
     return conn
 
 def get_base_settings():
@@ -198,80 +201,72 @@ def update_database():
     cursor = conn.cursor()
 
     try:
-        # 1. Get all users who have credentials
-        users_with_creds = conn.execute("SELECT id, username, client_id, client_secret FROM users WHERE client_id IS NOT NULL AND client_secret IS NOT NULL").fetchall()
+        # 1. Get all unique monitored channels across ALL users
+        all_channel_rows = conn.execute("SELECT DISTINCT login_name FROM channels").fetchall()
+        all_monitored_logins = [row['login_name'] for row in all_channel_rows]
         
-        all_monitored_logins = set()
-        
-        # 2. Iterate each user and poll
-        for user in users_with_creds:
-            uid = user['id']
-            username = user['username']
-            c_id = user['client_id']
-            c_secret = user['client_secret']
-            
-            # Fetch channels for this user
-            user_channels = conn.execute("SELECT login_name FROM channels WHERE user_id = ?", (uid,)).fetchall()
-            login_names = [row['login_name'] for row in user_channels]
-            
-            if not login_names:
-                continue
-
-            all_monitored_logins.update(login_names)
-            
-            logging.info(f"[Poller] Processing {len(login_names)} channels for user '{username}'...")
-            
-            # Authenticate
-            token = get_twitch_app_token(c_id, c_secret)
-            if not token:
-                logging.warning(f"[Poller] Skipping user '{username}': Could not auth.")
-                continue
-                
-            # Resolve IDs
-            user_id_map = get_user_ids(token, c_id, login_names)
-            
-            # Poll Live Status
-            live_data = get_live_streams_info(token, c_id, user_id_map)
-            
-            # Update Live Streams Table (Shared Cache)
-            # We iterate through this user's channels only
-            user_id_to_login = {v: k for k, v in user_id_map.items()}
-            
-            for login_name in login_names:
-                twitch_user_id = user_id_map.get(login_name)
-                stream_info = live_data.get(twitch_user_id) if twitch_user_id else None
-                
-                epg_id = f"{login_name}.tv"
-                
-                if stream_info: # LIVE
-                    display_name, is_live, stream_title, stream_game = login_name.title(), True, stream_info['title'], stream_info['game']
-                else: # OFFLINE
-                    display_name, is_live, stream_title, stream_game = f"[Offline] {login_name.title()}", False, None, None
-                
-                # We use INSERT OR REPLACE. Since multiple users might watch same channel,
-                # last one wins. This is fine as data should be identical.
-                cursor.execute(
-                    """INSERT OR REPLACE INTO live_streams 
-                       (login_name, epg_channel_id, display_name, is_live, stream_title, stream_game) 
-                       VALUES (?, ?, ?, ?, ?, ?)""",
-                    (login_name, epg_id, display_name, is_live, stream_title, stream_game)
-                )
-
-            # Poll VODs (if enabled)
-            if settings['vod_enabled']:
-                process_vods(cursor, token, c_id, login_names, user_id_map, settings['vod_count_per_channel'])
-                
-                
-            # Yield to other greenlets
-            gevent.sleep(0.5) # Increased from 0.1s to reduce CPU load
-
-        # 3. Garbage Collection
-        # streams that are in live_streams but NOT in all_monitored_logins should be removed
-        if all_monitored_logins:
-            placeholders = ','.join(['?'] * len(all_monitored_logins))
-            cursor.execute(f"DELETE FROM live_streams WHERE login_name NOT IN ({placeholders})", list(all_monitored_logins))
-        else:
+        if not all_monitored_logins:
+            logging.info("[Poller] No channels configured in database. Cleaning up live streams.")
             cursor.execute("DELETE FROM live_streams")
+            conn.commit()
+            return
+
+        # 2. Find valid Twitch API credentials (Global first, then user credentials)
+        c_id = settings.get('twitch_client_id')
+        c_secret = settings.get('twitch_client_secret')
+        
+        if not c_id or not c_secret:
+            first_user = conn.execute(
+                "SELECT client_id, client_secret FROM users WHERE client_id IS NOT NULL AND client_secret IS NOT NULL LIMIT 1"
+            ).fetchone()
+            if first_user:
+                c_id = first_user['client_id']
+                c_secret = first_user['client_secret']
+
+        if not c_id or not c_secret:
+            logging.warning("[Poller] No Twitch API credentials found (neither global nor user-specific). Skipping update cycle.")
+            return
+
+        token = get_twitch_app_token(c_id, c_secret)
+        if not token:
+            logging.warning("[Poller] Could not authenticate with Twitch API. Skipping cycle.")
+            return
+
+        logging.info(f"[Poller] Processing {len(all_monitored_logins)} unique channels in batch...")
+
+        # 3. Resolve User IDs in bulk
+        user_id_map = get_user_ids(token, c_id, all_monitored_logins)
+        
+        # 4. Poll Live Status in bulk
+        live_data = get_live_streams_info(token, c_id, user_id_map)
+        
+        # 5. Update Live Streams Table (Shared Cache)
+        for login_name in all_monitored_logins:
+            twitch_user_id = user_id_map.get(login_name)
+            stream_info = live_data.get(twitch_user_id) if twitch_user_id else None
+            
+            epg_id = f"{login_name}.tv"
+            
+            if stream_info: # LIVE
+                display_name, is_live, stream_title, stream_game = login_name.title(), True, stream_info['title'], stream_info['game']
+            else: # OFFLINE
+                display_name, is_live, stream_title, stream_game = f"[Offline] {login_name.title()}", False, None, None
+            
+            cursor.execute(
+                """INSERT OR REPLACE INTO live_streams 
+                   (login_name, epg_channel_id, display_name, is_live, stream_title, stream_game) 
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (login_name, epg_id, display_name, is_live, stream_title, stream_game)
+            )
+
+        # 6. Poll VODs (if enabled) - Deduplicated per channel
+        if settings['vod_enabled']:
+            processed_vod_logins = set()
+            process_vods(cursor, token, c_id, all_monitored_logins, user_id_map, settings['vod_count_per_channel'], processed_vod_logins)
+
+        # 7. Garbage Collection: Remove streams no longer monitored by any user
+        placeholders = ','.join(['?'] * len(all_monitored_logins))
+        cursor.execute(f"DELETE FROM live_streams WHERE login_name NOT IN ({placeholders})", list(all_monitored_logins))
 
         conn.commit()
         logging.info("[Poller] Update cycle complete.")
@@ -287,7 +282,6 @@ def parse_duration(duration_str):
     if not duration_str: return 0
     total_seconds = 0
     import re
-    # Match groups: 1h, 30m, 5s
     match = re.match(r'((?P<h>\d+)h)?((?P<m>\d+)m)?((?P<s>\d+)s)?', duration_str)
     if match:
         h = int(match.group('h') or 0)
@@ -296,10 +290,16 @@ def parse_duration(duration_str):
         total_seconds = h * 3600 + m * 60 + s
     return total_seconds
 
-def process_vods(cursor, token, client_id, login_names, user_id_map, vod_count):
-    """Helper to process VODs for a specific user session."""
-    
+def process_vods(cursor, token, client_id, login_names, user_id_map, vod_count, processed_vod_logins=None):
+    """Helper to process VODs for unique channels."""
+    if processed_vod_logins is None:
+        processed_vod_logins = set()
+        
     for login_name in login_names:
+        if login_name in processed_vod_logins:
+            continue
+        processed_vod_logins.add(login_name)
+        
         user_id = user_id_map.get(login_name)
         if not user_id: continue
         
@@ -308,15 +308,12 @@ def process_vods(cursor, token, client_id, login_names, user_id_map, vod_count):
 
         vod_category = f"{login_name.title()} VODs"
         
-        gevent.sleep(0.1) # Yield slightly for each user VODs processing
+        gevent.sleep(0.05) # Yield slightly for each VOD processing
         
         for vod in vods:
             thumbnail = vod['thumbnail_url'].replace('%{width}', '640').replace('%{height}', '360')
             duration_seconds = parse_duration(vod.get('duration', '0s'))
             
-            # Use UPSERT to preserve the 'id' (Primary Key) if the VOD already exists.
-            # strict=True on the DB init is not set for UNIQUE(vod_id, channel_login), 
-            # but init_db.py defines UNIQUE(vod_id, channel_login).
             cursor.execute(
                 """INSERT INTO vod_streams (vod_id, channel_login, title, created_at, category, thumbnail_url, duration) 
                    VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -334,7 +331,6 @@ def process_vods(cursor, token, client_id, login_names, user_id_map, vod_count):
         valid_vod_ids = [v['id'] for v in vods]
         if valid_vod_ids:
             placeholders = ','.join(['?'] * len(valid_vod_ids))
-            # We need to pass the login_name AND the list of valid IDs
             params = [login_name] + valid_vod_ids
             cursor.execute(f"DELETE FROM vod_streams WHERE channel_login = ? AND vod_id NOT IN ({placeholders})", params)
             logging.info(f"[Poller-VOD] Cleaned up VODs for {login_name}. Kept {len(valid_vod_ids)} VODs.")

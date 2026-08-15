@@ -3,7 +3,7 @@ from flask import (
 )
 from werkzeug.security import generate_password_hash, check_password_hash
 from db import get_db, get_user_by_username, get_setting
-from utils.mail import send_mail
+from utils.mail import send_mail, send_mail_async
 import secrets
 import datetime
 
@@ -51,10 +51,11 @@ def register():
                 else:
                     current_app.logger.info(f"[Auth] New user registered: {username} ({email})")
                 
-                # Send Welcome Email
+                # Send Welcome Email (Non-blocking)
                 subject = get_setting('email_subject_register', 'Welcome!')
                 body = get_setting('email_body_register', 'Welcome to TiviTwitch!')
-                send_mail(email, subject, body)
+                app = current_app._get_current_object()
+                send_mail_async(app, email, subject, body)
 
                 flash('Registration successful! Please login.', 'success')
                 return redirect(url_for('auth.login'))
@@ -128,13 +129,11 @@ def forgot_password():
             body_template = get_setting('email_body_reset', 'Link: {link}')
             body = body_template.replace('{link}', reset_link)
             
-            if send_mail(email, subject, body):
-                flash('Password reset link sent to your email.', 'success')
-            else:
-                flash('Failed to send email. Check logs/settings.', 'error')
+            app = current_app._get_current_object()
+            send_mail_async(app, email, subject, body)
+            flash('If an account with that email exists, a password reset link has been sent.', 'success')
         else:
-            # Don't reveal user existence? Or do? For this app, it's fine.
-            flash('Email not found.', 'error')
+            flash('If an account with that email exists, a password reset link has been sent.', 'success')
             
     return render_template('forgot_password.html')
 

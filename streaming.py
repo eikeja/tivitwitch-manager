@@ -60,16 +60,23 @@ def generate_epg_data(user_id=None):
     xml_content.append('</tv>')
     return '\n'.join(xml_content)
 
+# Cache for VOD playlist base URLs: Key=twitch_vod_id, Value={'base_url': str, 'expires': float}
+vod_cache = {}
+
 def _get_vod_playlist_response(session, twitch_vod_id, stream_url):
-    """(For VODs) Rewrites the playlist to point to our /vod-segment-proxy/."""
+    """(For VODs) Rewrites relative playlist segments directly to absolute Twitch CDN URLs."""
     try:
-        current_app.logger.info(f"[HLS-Proxy-VOD1] Fetching media playlist for VOD {twitch_vod_id}: {stream_url}")
+        current_app.logger.info(f"[HLS-VOD] Fetching media playlist for VOD {twitch_vod_id}: {stream_url}")
         response = session.http.get(stream_url)
         response.raise_for_status()
         media_playlist_text = response.text
     except Exception as e:
-        current_app.logger.error(f"[HLS-Proxy-VOD1] ERROR: Failed to fetch media playlist '{stream_url}': {e}")
+        current_app.logger.error(f"[HLS-VOD] ERROR: Failed to fetch media playlist '{stream_url}': {e}")
         return "Error fetching media playlist", 500
+
+    base_url = stream_url.rsplit('/', 1)[0] + '/'
+    # Cache base_url for 15 minutes
+    vod_cache[twitch_vod_id] = {'base_url': base_url, 'expires': time.time() + 900}
 
     output_playlist = []
     segment_count = 0
@@ -81,11 +88,10 @@ def _get_vod_playlist_response(session, twitch_vod_id, stream_url):
             output_playlist.append(line)
         else:
             segment_count += 1
-            segment_path = urlparse(line).path
-            proxy_url = f"/vod-segment-proxy/{twitch_vod_id}/{segment_path}"
-            output_playlist.append(proxy_url)
+            absolute_segment_url = urljoin(base_url, line)
+            output_playlist.append(absolute_segment_url)
     
-    current_app.logger.info(f"[HLS-Proxy-VOD1] Playlist for VOD {twitch_vod_id} rewritten to local proxy with {segment_count} segments.")
+    current_app.logger.info(f"[HLS-VOD] Playlist for VOD {twitch_vod_id} rewritten with {segment_count} direct CDN segments.")
     return Response('\n'.join(output_playlist), mimetype='application/vnd.apple.mpegurl')
 
 def generate_stream_data(stream_fd):
@@ -99,11 +105,8 @@ def generate_stream_data(stream_fd):
         total_yield_time = 0
         chunks_count = 0
         
-        # Use root logger to ensure capture by FileHandler (since we are in thread/generator)
         logger = logging.getLogger("flask.app") 
-        msg_start = f"[Live-Proxy] Diagnostics started. Chunk Size: {chunk_size}"
-        logger.info(msg_start)
-        print(msg_start, flush=True) # Fallback
+        logger.info(f"[Live-Proxy] Stream started. Chunk Size: {chunk_size}")
 
         while True:
             # 1. Twitch Read
@@ -131,17 +134,15 @@ def generate_stream_data(stream_fd):
             total_yield_time += yield_dur
             chunks_count += 1
             
-            # 3. Log (Every 2s)
+            # 3. Log (Every 30s to prevent log flooding)
             now = time.time()
-            if now - last_log_time >= 2:
+            if now - last_log_time >= 30:
                 elapsed = now - last_log_time
                 mb_s = (total_bytes / (1024*1024)) / elapsed
                 avg_read = (total_read_time / chunks_count) * 1000 if chunks_count else 0
                 avg_write = (total_yield_time / chunks_count) * 1000 if chunks_count else 0
                 
-                msg_speed = f"[Speed] Throughput: {mb_s:.2f} MB/s | Twitch Read (Avg): {avg_read:.1f}ms | Client Write (Avg): {avg_write:.1f}ms"
-                logger.info(msg_speed)
-                print(msg_speed, flush=True)
+                logger.info(f"[Speed] Throughput: {mb_s:.2f} MB/s | Twitch Read (Avg): {avg_read:.1f}ms | Client Write (Avg): {avg_write:.1f}ms")
                 
                 last_log_time = now
                 total_bytes = 0
@@ -203,10 +204,9 @@ def player_api():
 
     # --- 3. Live Streams ---
     if action == 'get_live_streams':
-        # Filter by user subscription
         if user_id:
             query = '''
-                SELECT l.* 
+                SELECT l.*, c.id as channel_id 
                 FROM live_streams l
                 JOIN channels c ON l.login_name = c.login_name
                 WHERE c.user_id = ?
@@ -214,33 +214,10 @@ def player_api():
             '''
             streams = db.execute(query, (user_id,)).fetchall()
         else:
-            # Fallback (shouldn't happen with auth)
-            streams = db.execute('SELECT * FROM live_streams ORDER BY is_live DESC, login_name ASC').fetchall()
+            streams = []
             
         current_app.logger.info(f"[XC-API] Delivering {len(streams)} live streams for user '{username}'.")
         
-        live_streams_json = []
-        for stream in streams:
-            # Use login_name as key for now, or maybe stream['login_name'] as ID? 
-            # TiviMate expects an integer stream_id mostly. 
-            # We don't have a stable integer ID per user-channel-link easily unless we use channels.id
-            # But live_streams table removed ID. 
-            # Let's use hash or just keep login_name if supported, or fake ID?
-            # Actually, we can use channels.id! We need to join to get it.
-            # Let's adjust query to get channels.id as stream_id
-            pass # See next block for fix logic (I can't edit mid-stream easily, but I will adjust query above)
-            
-        # Re-doing query to get channel ID which is stable for the user
-        if user_id:
-            query = '''
-                SELECT l.*, c.id as channel_id
-                FROM live_streams l
-                JOIN channels c ON l.login_name = c.login_name
-                WHERE c.user_id = ?
-                ORDER BY l.is_live DESC, l.login_name ASC
-            '''
-            streams = db.execute(query, (user_id,)).fetchall()
-            
         live_streams_json = []
         for stream in streams:
             display_name = stream['display_name']
@@ -538,10 +515,17 @@ def play_vod_stream_xc(username, password, stream_id, ext=None):
 
 @bp.route('/vod-segment-proxy/<string:twitch_vod_id>/<path:segment_path>')
 def vod_segment_proxy(twitch_vod_id, segment_path):
-    """STAGE 2: Intercepts segment requests and redirects to a valid Twitch CDN URL."""
+    """STAGE 2 (Fallback): Intercepts segment requests and redirects to a valid Twitch CDN URL."""
     current_app.logger.info(f"[VOD-Proxy-S2]: Request for segment '{segment_path}' for VOD {twitch_vod_id}")
-    session = streamlink.Streamlink()
     
+    # 1. Fast path: Check VOD cache
+    cached = vod_cache.get(twitch_vod_id)
+    if cached and time.time() < cached['expires']:
+        absolute_segment_url = urljoin(cached['base_url'], segment_path)
+        return redirect(absolute_segment_url)
+
+    # 2. Slow path: Query Streamlink if not cached
+    session = streamlink.Streamlink()
     try:
         streams = session.streams(f'twitch.tv/videos/{twitch_vod_id}')
         if "best" not in streams:
@@ -550,23 +534,10 @@ def vod_segment_proxy(twitch_vod_id, segment_path):
             
         media_playlist_url = streams["best"].url
         base_url = media_playlist_url.rsplit('/', 1)[0] + '/'
+        vod_cache[twitch_vod_id] = {'base_url': base_url, 'expires': time.time() + 900}
         
-        response = session.http.get(media_playlist_url)
-        response.raise_for_status()
-        media_playlist_text = response.text
-        
-        for line in media_playlist_text.splitlines():
-            line = line.strip()
-            if not line or line.startswith('#'): continue
-            
-            line_path = urlparse(line).path
-            if line_path.endswith(segment_path):
-                absolute_segment_url = urljoin(base_url, line)
-                current_app.logger.info(f"[VOD-Proxy-S2]: Redirecting to Twitch CDN for segment.")
-                return redirect(absolute_segment_url)
-
-        current_app.logger.error(f"[VOD-Proxy-S2] ERROR: Segment '{segment_path}' not found in fresh playlist for VOD {twitch_vod_id}.")
-        return "Segment not found in playlist", 404
+        absolute_segment_url = urljoin(base_url, segment_path)
+        return redirect(absolute_segment_url)
         
     except Exception as e:
         current_app.logger.error(f"[VOD-Proxy-S2] ERROR: {e}")
