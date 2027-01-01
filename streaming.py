@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 import html
 from urllib.parse import urljoin, urlparse
 import os
+import re
 import logging
 import zlib
 
@@ -84,6 +85,9 @@ def _get_vod_playlist_response(session, twitch_vod_id, stream_url):
     for line in media_playlist_text.splitlines():
         line = line.strip()
         if not line: continue
+        if line.startswith('#EXT-X-MAP:'):
+            # fMP4 VODs: players resolve a relative init segment against our server, not Twitch
+            line = re.sub(r'(?<=[:,])URI="([^"]*)"', lambda m: f'URI="{urljoin(base_url, m[1])}"', line)
         if line.startswith('#'):
             output_playlist.append(line)
         else:
